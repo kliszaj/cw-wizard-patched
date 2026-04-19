@@ -10,9 +10,14 @@ from decimal import Decimal
 from pathlib import Path
 
 # Dependencies imports
-import requests
+# PATCH: swap `requests` for `curl_cffi.requests` so HTTPS requests use a real
+# browser's TLS fingerprint (Firefox). Cardmarket is behind Cloudflare, which
+# rejects vanilla Python `requests` at the TLS layer regardless of headers.
+from curl_cffi import requests
 from bs4 import BeautifulSoup
 import browser_cookie3
+
+_IMPERSONATE = "firefox135"
 
 
 # Global variables
@@ -64,9 +69,16 @@ REQUEST_ERRORS  = { 307: ['Temporary Redirect', 'Particular requests can deliver
 CREDENTIALS_PATH = Path.cwd().joinpath('credentials.json')
 
 REQUEST_HEADERS = {
-    "accept": "*/*",
-    "accept-language": "*",
-    "dnt": "1"
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+    "Accept-Encoding": "gzip, deflate, br",
+    "DNT": "1",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
 }
 
 
@@ -208,11 +220,32 @@ def extract_log_in_error_msg(response):
 def cardmarket_log_in(session, credentials, silently=False):
     funct_result = FunctResult()
 
-    if not silently:
-        LOG.debug('------- The Wizard start for you a temporary session on Cardmarket...')
-        LOG.debug('  |____ This temp session isn\'t related to your browser, it\'s like private navigation session.')
-        LOG.debug('  |____ No cookies will be stored/remains at the end.\n')
+    # PATCH: skip fresh login. Browser cookies loaded into the session already
+    # authenticate us; attempting to fetch /Login while logged in redirects to
+    # the main page (no __cmtkn) and otherwise Cloudflare makes fresh login
+    # brittle. Verify auth by hitting the main page and looking for logged-in
+    # markers instead.
+    try:
+        response = session.get(CARDMARKET_BASE_URL + '/en/' + CURR_GAME)
+    except Exception as e:
+        funct_result.addError('Unable to connect to Cardmarket.\nReason: {}'.format(e))
+        return funct_result
 
+    if response.status_code != 200:
+        funct_result.addDetailedRequestError('access to Cardmarket', response)
+        return funct_result
+
+    if 'userPassword' in response.text or 'PostGetAction/User_Login' not in response.text and 'My Account' not in response.text:
+        # Not logged in — browser cookies missing or expired
+        funct_result.addError('Browser cookies do not show a logged-in Cardmarket session. '
+                              'Log in to Cardmarket in your browser first, then re-run.')
+        return funct_result
+
+    if not silently:
+        LOG.info('Using existing browser session (already logged in).\n')
+    return funct_result
+
+    # -- dead code below, kept for reference --
     # Step 1: Get the login page html (to retrieve the login token)
     try:
         response_get_login_page = session.get(CARDMARKET_BASE_URL + '/Login')
@@ -259,22 +292,9 @@ def cardmarket_log_in(session, credentials, silently=False):
 
 
 def cardmarket_log_out(session, silently=False):
-    funct_result = FunctResult()
-
-    if not silently:
-        LOG.debug('------- The Wizard log out of the temporary session on Cardmarket...\n')
-
-    time.sleep(DELAY_BETWEEN_REQUEST)
-    response_get_logout = session.get('{}/en/{}/PostGetAction/User_Logout'.format(CARDMARKET_BASE_URL, CURR_GAME))
-    if response_get_logout.status_code != 200:
-        # Issue with the request
-        funct_result.addDetailedRequestError('logout of Cardmarket', response_get_logout)
-        return funct_result
-
-    if not silently:
-        LOG.info('Successfully logout!')
-
-    return funct_result
+    # PATCH: no-op. We're using the browser's live session, not a temp one;
+    # logging out would nuke the user's active browser login.
+    return FunctResult()
 
 
 def rename_dict_key(dictionnary, old_key_name, new_key_name):
@@ -381,11 +401,19 @@ def retrieve_wantlist(session, wantlist_url, continue_on_warning=False):
 
         for attribute_name, column_index in column_correlation_table.items():
             if attribute_name not in ['amount', 'name', 'languages', 'maxPrice']:
-                span_child = row.contents[column_index].find('span', class_='sr-only')
+                # PATCH: Bootstrap 4 'sr-only' was renamed to 'visually-hidden' in BS5
+                span_child = row.contents[column_index].find('span', class_='visually-hidden') \
+                             or row.contents[column_index].find('span', class_='sr-only')
                 if span_child is not None:
                     card[attribute_name] = span_child.contents[0]
 
-        card['maxPrice'] = row.contents[column_correlation_table['maxPrice']].span.contents[0]
+        # PATCH: maxPrice cell may be empty (no span) if user never set a cap
+        price_cell = row.contents[column_correlation_table['maxPrice']]
+        price_span = price_cell.find('span') if price_cell else None
+        if price_span is None or not price_span.contents:
+            card['maxPrice'] = 'N/A'
+        else:
+            card['maxPrice'] = price_span.contents[0]
         # If maxPrice is a value we convert it into a Decimal
         if card['maxPrice'] != 'N/A':
             card['maxPrice'] = Decimal(card['maxPrice'].split(' ')[0].replace('.','').replace(',','.'))
@@ -575,9 +603,14 @@ def populate_sellers_dict(session, sellers, wantlist, articles_comment=False, co
                     break
 
                 # Step 4.F: Create the new article
+                # PATCH: DOM changed. Condition now lives in <a class="article-condition" title="...">.
+                # The first <a> in product-attributes is now the expansion link, not the condition.
                 article_attributes = article_row.find('div', class_='product-attributes')
-                article_condition = article_attributes.a.span.contents[0]
-                article_language = article_attributes.find('span', class_='icon')['data-original-title']
+                condition_tag = article_attributes.find('a', class_='article-condition')
+                article_condition = condition_tag['title'] if condition_tag and condition_tag.has_attr('title') \
+                    else (condition_tag.find('span').contents[0] if condition_tag and condition_tag.find('span') else 'Near Mint')
+                language_tag = article_attributes.find('span', attrs={'data-original-title': True})
+                article_language = language_tag['data-original-title'] if language_tag else 'English'
 
                 article_dict = { 'name': card['title'], 'url': card_full_url, 'language': article_language, 'condition': article_condition, 'price': price }
 
@@ -648,7 +681,8 @@ def build_result_page(wantlists_info, max_sellers, sellers, relevant_sellers):
 
     # Step 1: Retrieve content of template.html
     soup = None
-    template_path = Path.cwd().joinpath('assets', 'template.html')
+    # PATCH: resolve assets relative to this file, not the caller's cwd
+    template_path = Path(__file__).resolve().parent.joinpath('assets', 'template.html')
     try:
         with open(template_path, 'r', encoding='utf-8') as template_file:
             template_contents = template_file.read()
@@ -755,7 +789,7 @@ def cardmarket_wantlist_wizard(browser_name, user_agent, credentials, wantlist_u
     LOG.warning('Be aware that he\'s very old and can be sometimes grumpy and slow to perform all these tasks.\r\n')
 
     # Step 1: Create a web session (to be able to stay connected)
-    with requests.Session() as session:
+    with requests.Session(impersonate=_IMPERSONATE) as session:
         # Setting cookies and headers to bypass / skip Cloudflare protection
         session.cookies = get_cardmarket_cookies(browser_name)
         headers = REQUEST_HEADERS.copy()
@@ -925,7 +959,7 @@ def check_credentials_validity(browser_name, user_agent, credentials, silently=F
     funct_result = FunctResult()
 
      # Step 1: Create a web session
-    with requests.Session() as session:
+    with requests.Session(impersonate=_IMPERSONATE) as session:
         # Setting cookies and headers to bypass / skip Cloudflare protection
         session.cookies = get_cardmarket_cookies(browser_name)
         headers = REQUEST_HEADERS.copy()
